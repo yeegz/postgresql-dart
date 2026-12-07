@@ -41,4 +41,45 @@ void main() {
     // handshake failure, the server side would never observe it closing.
     await serverSideClosed.future.timeout(Duration(seconds: 5));
   });
+  test('a TLS handshake that stalls after the server accepts SSL does not leak '
+      'the socket', () async {
+    final serverSocket = await ServerSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    final serverSideClosed = Completer<void>();
+    serverSocket.listen((socket) {
+      var acceptedSsl = false;
+      socket.listen(
+        (_) {
+          // Accept the SSLRequest, then never answer the TLS ClientHello.
+          if (!acceptedSsl) {
+            acceptedSsl = true;
+            socket.add([0x53]); // 'S'
+          }
+        },
+        onDone: serverSideClosed.complete,
+        onError: (_) => serverSideClosed.complete(),
+      );
+    });
+    addTearDown(serverSocket.close);
+
+    await expectLater(
+      Connection.open(
+        Endpoint(
+          host: 'localhost',
+          port: serverSocket.port,
+          database: 'dart_test',
+          username: 'postgres',
+        ),
+        settings: ConnectionSettings(
+          sslMode: SslMode.require,
+          connectTimeout: Duration(milliseconds: 200),
+        ),
+      ),
+      throwsA(isA<TimeoutException>()),
+    );
+
+    await serverSideClosed.future.timeout(Duration(seconds: 5));
+  });
 }

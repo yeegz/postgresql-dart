@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:async/async.dart' as async;
-import 'package:charcode/ascii.dart';
 import 'package:meta/meta.dart';
 import 'package:pool/pool.dart' as pool;
 import 'package:stack_trace/stack_trace.dart';
@@ -23,6 +22,7 @@ import 'connection_info.dart';
 import 'database_info.dart';
 import 'keep_alive.dart';
 import 'resolved_settings.dart';
+import 'tls.dart';
 
 /// Zone key of the [_LockScope]s whose `run` or `runTx` callback the current
 /// zone is inside.
@@ -339,157 +339,59 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
   }) async {
     final host = endpoint.host;
     final port = endpoint.port;
-
-    var socket = await Socket.connect(
-      endpoint.isUnixSocket
-          ? InternetAddress(host, type: InternetAddressType.unix)
-          : host,
-      port,
-      timeout: settings.connectTimeout,
-    );
-
-    if (!endpoint.isUnixSocket) {
-      try {
-        // Disable Nagle's algorithm before the first write, including the SSL
-        // request and TLS handshake. The VM reports a failure to set it by
-        // throwing, never by returning false.
-        socket.setOption(SocketOption.tcpNoDelay, true);
-      } on UnsupportedError {
-        // Some socket implementations do not support this option.
-      } catch (_) {
-        // No channel owns the socket yet if configuring it fails.
-        socket.destroy();
-        rethrow;
-      }
-    }
-
-    if (!endpoint.isUnixSocket) {
-      // Must happen before the TLS upgrade: SecureSocket has no setRawOption.
-      applyKeepAlive(socket, settings.keepAlive);
-    }
-
-    final sslCompleter = Completer<int>();
-    // ignore: cancel_subscriptions
-    final subscription = socket.listen(
-      (data) {
-        if (sslCompleter.isCompleted) {
-          return;
-        }
-        if (data.length != 1) {
-          sslCompleter.completeError(
-            PgException(
-              'Could not initialize SSL connection, received unknown byte stream.',
-            ),
-          );
-          return;
-        }
-
-        sslCompleter.complete(data.first);
-      },
-      onDone: () {
-        if (sslCompleter.isCompleted) {
-          return;
-        }
-        sslCompleter.completeError(
-          PgException(
-            'Could not initialize SSL connection, connection closed during handshake.',
-          ),
-        );
-      },
-      onError: (e) {
-        if (sslCompleter.isCompleted) {
-          return;
-        }
-        sslCompleter.completeError(e);
-      },
-    );
+    final address = endpoint.isUnixSocket
+        ? InternetAddress(host, type: InternetAddressType.unix)
+        : host;
 
     Stream<Uint8List> adaptedStream;
-    var secure = false;
+    StreamSink<List<int>> outgoingSocket;
+    final secure = settings.sslMode != SslMode.disable;
 
-    if (settings.sslMode != SslMode.disable) {
-      try {
-        // Query if SSL is possible by sending a SSLRequest message
-        final byteBuffer = ByteData(8);
-        byteBuffer.setUint32(0, 8);
-        byteBuffer.setUint32(4, 80877103);
-        socket.add(byteBuffer.buffer.asUint8List());
-
-        final byte = await sslCompleter.future.timeout(settings.connectTimeout);
-
-        if (byte == $S) {
-          // SSL is supported, upgrade!
-          subscription.pause();
-
-          // `.timeout()` below doesn't cancel the handshake - if it later
-          // succeeds anyway (after we've given up on it), close the
-          // resulting secure socket instead of leaking it, since nothing
-          // else would ever reach it.
-          var gaveUpOnHandshake = false;
-          final secureFuture = SecureSocket.secure(
-            socket,
-            context: settings.securityContext,
-            onBadCertificate: settings.sslMode.ignoreCertificateIssues
-                ? (_) => true
-                : (c) => throw BadCertificateException(c),
-          );
-          unawaited(
-            secureFuture
-                .then((s) {
-                  if (gaveUpOnHandshake) {
-                    s.destroy();
-                  }
-                })
-                .catchError((_) {}),
-          );
-          socket = await secureFuture.timeout(
-            settings.connectTimeout,
-            onTimeout: () {
-              gaveUpOnHandshake = true;
-              throw TimeoutException('SSL handshake timed out');
-            },
-          );
-          secure = true;
-
-          // We can listen to the secured socket again, the existing subscription is
-          // ignored.
-          adaptedStream = socket;
-        } else {
-          // This server does not support SSL
-          throw PgException(
-            'Server does not support SSL, but it was required (default configuration). '
-            'To disable secure connections, use `ConnectionSettings(sslMode: SslMode.disable)`.',
-          );
-        }
-      } catch (_) {
-        // The SSL handshake failed (timeout, bad cert, or the server doesn't
-        // support SSL) - at this point `PgConnectionImplementation` hasn't
-        // been constructed yet, so `connect()`'s own cleanup can't reach
-        // this socket. Close it here instead of leaking it.
-        socket.destroy();
-        unawaited(subscription.cancel());
-        rethrow;
-      }
+    if (secure) {
+      (adaptedStream, outgoingSocket) = await connectTls(
+        address,
+        port,
+        settings,
+        isUnixSocket: endpoint.isUnixSocket,
+      );
     } else {
-      // We've listened to the stream already and sockets are single-subscription
-      // streams. Expose it as a new stream.
-      adaptedStream = async.SubscriptionStream(subscription);
+      final socket = await Socket.connect(
+        address,
+        port,
+        timeout: settings.connectTimeout,
+      );
+
+      if (!endpoint.isUnixSocket) {
+        try {
+          // Disable Nagle's algorithm before the first write. The VM reports a
+          // failure to set it by throwing, never by returning false.
+          socket.setOption(SocketOption.tcpNoDelay, true);
+        } on UnsupportedError {
+          // Some socket implementations do not support this option.
+        } catch (_) {
+          // No channel owns the socket yet if configuring it fails.
+          socket.destroy();
+          rethrow;
+        }
+        applyKeepAlive(socket, settings.keepAlive);
+      }
+
+      adaptedStream = StreamView(socket);
+      outgoingSocket = async.StreamSinkExtensions(socket).transform<Uint8List>(
+        async.StreamSinkTransformer.fromHandlers(
+          handleDone: (out) {
+            // As per the stream channel's guarantees, closing the sink should
+            // close the channel in both directions.
+            socket.destroy();
+            return out.close();
+          },
+        ),
+      );
     }
 
     if (incomingBytesTransformer != null) {
       adaptedStream = adaptedStream.transform(incomingBytesTransformer);
     }
-
-    final outgoingSocket = async.StreamSinkExtensions(socket).transform<Uint8List>(
-      async.StreamSinkTransformer.fromHandlers(
-        handleDone: (out) {
-          // As per the stream channel's guarantees, closing the sink should close
-          // the channel in both directions.
-          socket.destroy();
-          return out.close();
-        },
-      ),
-    );
 
     return (
       StreamChannel<List<int>>(

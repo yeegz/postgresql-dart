@@ -15,7 +15,15 @@ const _soKeepAliveOther = 8;
 ///
 /// This is best-effort: if the platform rejects an option, it keeps its OS
 /// default. Timings that are not set are left at the OS default.
-void applyKeepAlive(Socket socket, KeepAliveSettings settings) {
+void applyKeepAlive(Socket socket, KeepAliveSettings settings) =>
+    applyKeepAliveWith(socket.setRawOption, settings);
+
+/// Same as [applyKeepAlive], setting the options with [setRawOption], such as
+/// [RawSocket.setRawOption].
+void applyKeepAliveWith(
+  void Function(RawSocketOption option) setRawOption,
+  KeepAliveSettings settings,
+) {
   if (settings.enabled != true) {
     return;
   }
@@ -26,7 +34,7 @@ void applyKeepAlive(Socket socket, KeepAliveSettings settings) {
 
   void setInt(int level, int option, int value) {
     try {
-      socket.setRawOption(RawSocketOption.fromInt(level, option, value));
+      setRawOption(RawSocketOption.fromInt(level, option, value));
     } on Object {
       // Not supported on this platform or kernel: use the OS default.
     }

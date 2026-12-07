@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:postgres/postgres.dart';
+import 'package:postgres/src/connection/tls.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -13,7 +14,7 @@ void main() {
     () async {
       final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(listener.close);
-      late Socket client;
+      late RawSocket client;
       final noDelay = Completer<int>();
       final peerClosed = Completer<void>();
       listener.listen((peer) {
@@ -34,21 +35,18 @@ void main() {
         }, onDone: peerClosed.complete);
       });
 
+      connectRawSocket = (host, port, {timeout}) async =>
+          client = await RawSocket.connect(host, port, timeout: timeout);
+      addTearDown(() => connectRawSocket = RawSocket.connect);
+
       await expectLater(
-        IOOverrides.runZoned(
-          () => Connection.open(
-            Endpoint(
-              host: '127.0.0.1',
-              port: listener.port,
-              database: 'postgres',
-            ),
-            settings: ConnectionSettings(sslMode: SslMode.require),
+        Connection.open(
+          Endpoint(
+            host: '127.0.0.1',
+            port: listener.port,
+            database: 'postgres',
           ),
-          socketConnect:
-              (host, port, {sourceAddress, sourcePort = 0, timeout}) async {
-                final task = await Socket.startConnect(host, port);
-                return client = await task.socket;
-              },
+          settings: ConnectionSettings(sslMode: SslMode.require),
         ),
         throwsA(isA<PgException>()),
       );
@@ -72,21 +70,27 @@ void main() {
     expect(connection.isOpen, isTrue);
   });
 
-  test(
-    'Given a TCP connection requiring TLS, '
-    'when the server refuses TLS, '
-    'then TCP_NODELAY precedes SSLRequest and the socket is destroyed.',
-    () async {
-      final socket = _StartupSocket();
+  test('Given a TCP connection requiring TLS, '
+      'when the server refuses TLS, '
+      'then the socket is closed.', () async {
+    // TCP_NODELAY before the SSLRequest is checked on Linux by the first test.
+    final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(listener.close);
+    final peerClosed = Completer<void>();
+    listener.listen((peer) {
+      addTearDown(peer.destroy);
+      peer.listen((_) => peer.add([78]), onDone: peerClosed.complete);
+    });
 
-      await expectLater(
-        socket.open(sslMode: SslMode.require),
-        throwsA(isA<PgException>()),
-      );
-
-      expect(socket.events, ['tcpNoDelay=true', 'sslRequest', 'destroy']);
-    },
-  );
+    await expectLater(
+      Connection.open(
+        Endpoint(host: '127.0.0.1', port: listener.port, database: 'postgres'),
+        settings: ConnectionSettings(sslMode: SslMode.require),
+      ),
+      throwsA(isA<PgException>()),
+    );
+    await peerClosed.future.timeout(Duration(seconds: 5));
+  });
 
   test('Given a socket that returns false for TCP_NODELAY, '
       'when opening the connection, '
